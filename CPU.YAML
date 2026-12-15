@@ -1,0 +1,853 @@
+name: CPU and Memory Incident Investigation
+hosts: all
+gather_facts: yes
+name: CPU and Memory Incident Investigation
+hosts: all
+gather_facts: yes
+become: "{{ ansible_system == 'Linux' }}"
+become_method: sudo
+vars:
+incident_number: "INC000000"
+expected_hostname: ""
+expected_ip: ""
+cloud_provider: "AWS" # AWS or Azure
+investigation_type: "both" # cpu, memory, both
+top_processes: 15
+tasks:
+# ------------------------------------------------
+# STEP 1 - INCIDENT DETAILS
+# ------------------------------------------------
+name: Display incident information
+ansible.builtin.debug:
+msg:
+"Incident Number: {{ incident_number }}"
+"Cloud Provider: {{ cloud_provider }}"
+"Expected Hostname: {{ expected_hostname }}"
+"Expected IP: {{ expected_ip }}"
+# ------------------------------------------------
+# STEP 2 - VALIDATE LINUX SERVER
+# ------------------------------------------------
+name: Collect Linux hostname
+ansible.builtin.command: hostname
+register: linux_hostname
+changed_when: false
+when: ansible_system == "Linux"
+name: Collect Linux IP address
+ansible.builtin.command: hostname -I
+register: linux_ip
+changed_when: false
+when: ansible_system == "Linux"
+name: Collect Linux OS information
+ansible.builtin.command: cat /etc/os-release
+register: linux_os
+changed_when: false
+when: ansible_system == "Linux"
+name: Display Linux server validation
+ansible.builtin.debug:
+msg:
+"Hostname: {{ linux_hostname.stdout }}"
+"IP Address: {{ linux_ip.stdout }}"
+"Operating System: {{ linux_os.stdout }}"
+"Expected Hostname: {{ expected_hostname }}"
+"Expected IP: {{ expected_ip }}"
+"Hostname Match: {{ (expected_hostname | length == 0) or (linux_hostname.stdout | trim == expected_hostname) }}"
+"IP Match: {{ (expected_ip | length == 0) or (expected_ip in linux_ip.stdout.split()) }}"
+when: ansible_system == "Linux"
+# ------------------------------------------------
+# STEP 3 - LINUX CPU INVESTIGATION
+# ------------------------------------------------
+name: Collect Linux CPU utilization
+ansible.builtin.shell: |
+top -b -n 1 | head -20
+register: linux_cpu_summary
+changed_when: false
+when:
+ansible_system == "Linux"
+investigation_type in ["cpu", "both"]
+name: Identify top Linux CPU processes
+ansible.builtin.shell: |
+ps -eo pid,ppid,user,%cpu,%mem,etime,cmd \
+--sort=-%cpu | head -{{ top_processes + 1 }}
+register: linux_top_cpu
+changed_when: false
+when:
+ansible_system == "Linux"
+investigation_type in ["cpu", "both"]
+name: Display Linux CPU findings
+ansible.builtin.debug:
+msg:
+"CPU Summary:"
+"{{ linux_cpu_summary.stdout }}"
+"Top CPU Processes:"
+"{{ linux_top_cpu.stdout_lines }}"
+when:
+ansible_system == "Linux"
+investigation_type in ["cpu", "both"]
+# ------------------------------------------------
+# STEP 4 - LINUX MEMORY INVESTIGATION
+# ------------------------------------------------
+name: Collect Linux memory utilization
+ansible.builtin.command: free -m
+register: linux_memory
+changed_when: false
+when:
+ansible_system == "Linux"
+investigation_type in ["memory", "both"]
+name: Identify top Linux memory processes
+ansible.builtin.shell: |
+ps -eo pid,ppid,user,%mem,%cpu,rss,vsz,etime,cmd \
+--sort=-%mem | head -{{ top_processes + 1 }}
+register: linux_top_memory
+changed_when: false
+when:
+ansible_system == "Linux"
+investigation_type in ["memory", "both"]
+name: Display Linux memory findings
+ansible.builtin.debug:
+msg:
+"Memory Summary:"
+"{{ linux_memory.stdout }}"
+"Top Memory Processes:"
+"{{ linux_top_memory.stdout_lines }}"
+when:
+ansible_system == "Linux"
+investigation_type in ["memory", "both"]
+# ------------------------------------------------
+# STEP 5 - LINUX PROCESS OWNERSHIP
+# ------------------------------------------------
+name: Collect Linux process ownership and cgroup
+ansible.builtin.shell: |
+echo "PID: {{ item }}"
+ps -fp {{ item }}
+echo "CGROUP:"
+cat /proc/{{ item }}/cgroup 2>/dev/null || true
+echo "EXECUTABLE:"
+readlink -f /proc/{{ item }}/exe 2>/dev/null || true
+loop: "{{ (linux_top_cpu.stdout_lines[1:] | default([]) | map('regex_search', '^\s([0-9]+)') | select('string') | list) if investigation_type in ['cpu', 'both'] else [] }}"
+register: linux_process_ownership
+changed_when: false
+when: ansible_system == "Linux"
+name: Display Linux ownership information
+ansible.builtin.debug:
+var: linux_process_ownership.results
+when:
+ansible_system == "Linux"
+investigation_type in ["cpu", "both"]
+# ------------------------------------------------
+# STEP 6 - WINDOWS SERVER VALIDATION
+# ------------------------------------------------
+name: Collect Windows server information
+ansible.windows.win_powershell:
+script: |
+$os = Get-CimInstance Win32_OperatingSystem
+$computer = Get-CimInstance Win32_ComputerSystem
+[PSCustomObject]@{
+Hostname = $env:COMPUTERNAME
+IPAddress = (Get-NetIPAddress -AddressFamily IPv4 |
+Where-Object {$_.IPAddress -notlike '127.' -and
+$_.IPAddress -notlike '169.254.'} |
+Select-Object -ExpandProperty IPAddress) -join ', '
+OS = $os.Caption
+Version = $os.Version
+Manufacturer = $computer.Manufacturer
+Model = $computer.Model
+} | ConvertTo-Json -Depth 3
+register: windows_server_info
+when: ansible_system == "Win32NT"
+name: Display Windows validation
+ansible.builtin.debug:
+var: windows_server_info.output
+when: ansible_system == "Win32NT"
+# ------------------------------------------------
+# STEP 7 - WINDOWS CPU INVESTIGATION
+# ------------------------------------------------
+name: Collect Windows CPU and process information
+ansible.windows.win_powershell:
+script: |
+$interval = 2
+$logicalProcessors = (Get-CimInstance Win32_ComputerSystem).NumberOfLogicalProcessors
+$before = Get-Process
+Start-Sleep -Seconds $interval
+$after = Get-Process
+$cpuResults = foreach ($p in $after) {
+$old = $before | Where-Object Id -eq $p.Id |
+Select-Object -First 1
+if ($null -ne $old) {
+$delta = $p.CPU - $old.CPU
+$usage = ($delta / $interval / $logicalProcessors) * 100
+[PSCustomObject]@{
+PID = $p.Id
+Name = $p.ProcessName
+CPUPercent = [math]::Round($usage, 2)
+WorkingSetMB = [math]::Round($p.WorkingSet64 / 1MB, 2)
+}
+}
+}
+$top = $cpuResults |
+Sort-Object CPUPercent -Descending |
+Select-Object -First {{ top_processes }}
+$details = foreach ($p in $top) {
+$proc = Get-CimInstance Win32_Process `
+-Filter "ProcessId=$($p.PID)"
+$owner = if ($proc) {
+Invoke-CimMethod -InputObject $proc -MethodName GetOwner
+}
+[PSCustomObject]@{
+PID = $p.PID
+Process = $p.Name
+CPUPercent = $p.CPUPercent
+WorkingSetMB = $p.WorkingSetMB
+ParentPID = $proc.ParentProcessId
+ExecutablePath = $proc.ExecutablePath
+CommandLine = $proc.CommandLine
+Owner = if ($owner.ReturnValue -eq 0) {
+"$($owner.Domain)$($owner.User)"
+} else { "Unavailable" }
+}
+}
+$details | ConvertTo-Json -Depth 5
+register: windows_cpu_results
+when:
+ansible_system == "Win32NT"
+investigation_type in ["cpu", "both"]
+name: Display Windows CPU investigation
+ansible.builtin.debug:
+var: windows_cpu_results.output
+when:
+ansible_system == "Win32NT"
+investigation_type in ["cpu", "both"]
+# ------------------------------------------------
+# STEP 8 - WINDOWS MEMORY INVESTIGATION
+# ------------------------------------------------
+name: Collect Windows memory utilization and top processes
+ansible.windows.win_powershell:
+script: |
+$memory = Get-Counter `
+'\Memory\Available MBytes',
+'\Memory% Committed Bytes In Use'
+$os = Get-CimInstance Win32_OperatingSystem
+$totalMemoryMB = [math]::Round(
+$os.TotalVisibleMemorySize / 1024, 2)
+$availableMB = [math]::Round(
+$os.FreePhysicalMemory / 1024, 2)
+$top = Get-Process |
+Sort-Object WorkingSet64 -Descending |
+Select-Object -First {{ top_processes }}
+$details = foreach ($p in $top) {
+$proc = Get-CimInstance Win32_Process `
+-Filter "ProcessId=$($p.Id)"
+$owner = if ($proc) {
+Invoke-CimMethod -InputObject $proc -MethodName GetOwner
+}
+[PSCustomObject]@{
+PID = $p.Id
+Name = $p.ProcessName
+WorkingSetMB = [math]::Round(
+$p.WorkingSet64 / 1MB, 2)
+PrivateMemoryMB = [math]::Round(
+$p.PrivateMemorySize64 / 1MB, 2)
+ParentPID = $proc.ParentProcessId
+ExecutablePath = $proc.ExecutablePath
+CommandLine = $proc.CommandLine
+Owner = if ($owner.ReturnValue -eq 0) {
+"$($owner.Domain)$($owner.User)"
+} else { "Unavailable" }
+}
+}
+[PSCustomObject]@{
+TotalMemoryMB = $totalMemoryMB
+AvailableMemoryMB = $availableMB
+UsedMemoryMB = $totalMemoryMB - $availableMB
+CounterData = $memory.CounterSamples |
+Select-Object Path, CookedValue
+TopProcesses = $details
+} | ConvertTo-Json -Depth 6
+register: windows_memory_results
+when:
+ansible_system == "Win32NT"
+investigation_type in ["memory", "both"]
+name: Display Windows memory investigation
+ansible.builtin.debug:
+var: windows_memory_results.output
+when:
+ansible_system == "Win32NT"
+investigation_type in ["memory", "both"]
+# ------------------------------------------------
+# STEP 9 - INVESTIGATION COMPLETION
+# ------------------------------------------------
+name: Investigation completion summary
+ansible.builtin.debug:
+msg:
+"Incident: {{ incident_number }}"
+"Hostname: {{ ansible_hostname }}"
+"Operating System: {{ ansible_distribution | default(ansible_system) }}"
+"Investigation Type: {{ investigation_type }}"
+"Cloud Provider: {{ cloud_provider }}"
+"Investigation Status: Data collection completed"
+hosts: all
+gather_facts: yes
+become: "{{ ansible_system == 'Linux' }}"
+become_method: sudo
+vars:
+incident_number: "INC000000"
+expected_hostname: ""
+expected_ip: ""
+cloud_provider: "AWS" # AWS or Azure
+investigation_type: "both" # cpu, memory, both
+top_processes: 15
+tasks:
+# ------------------------------------------------
+# STEP 1 - INCIDENT DETAILS
+# ------------------------------------------------
+name: Display incident information
+ansible.builtin.debug:
+msg:
+"Incident Number: {{ incident_number }}"
+"Cloud Provider: {{ cloud_provider }}"
+"Expected Hostname: {{ expected_hostname }}"
+"Expected IP: {{ expected_ip }}"
+# ------------------------------------------------
+# STEP 2 - VALIDATE LINUX SERVER
+# ------------------------------------------------
+name: Collect Linux hostname
+ansible.builtin.command: hostname
+register: linux_hostname
+changed_when: false
+when: ansible_system == "Linux"
+name: Collect Linux IP address
+ansible.builtin.command: hostname -I
+register: linux_ip
+changed_when: false
+when: ansible_system == "Linux"
+name: Collect Linux OS information
+ansible.builtin.command: cat /etc/os-release
+register: linux_os
+changed_when: false
+when: ansible_system == "Linux"
+name: Display Linux server validation
+ansible.builtin.debug:
+msg:
+"Hostname: {{ linux_hostname.stdout }}"
+"IP Address: {{ linux_ip.stdout }}"
+"Operating System: {{ linux_os.stdout }}"
+"Expected Hostname: {{ expected_hostname }}"
+"Expected IP: {{ expected_ip }}"
+"Hostname Match: {{ (expected_hostname | length == 0) or (linux_hostname.stdout | trim == expected_hostname) }}"
+"IP Match: {{ (expected_ip | length == 0) or (expected_ip in linux_ip.stdout.split()) }}"
+when: ansible_system == "Linux"
+# ------------------------------------------------
+# STEP 3 - LINUX CPU INVESTIGATION
+# ------------------------------------------------
+name: Collect Linux CPU utilization
+ansible.builtin.shell: |
+top -b -n 1 | head -20
+register: linux_cpu_summary
+changed_when: false
+when:
+ansible_system == "Linux"
+investigation_type in ["cpu", "both"]
+name: Identify top Linux CPU processes
+ansible.builtin.shell: |
+ps -eo pid,ppid,user,%cpu,%mem,etime,cmd \
+--sort=-%cpu | head -{{ top_processes + 1 }}
+register: linux_top_cpu
+changed_when: false
+when:
+ansible_system == "Linux"
+investigation_type in ["cpu", "both"]
+name: Display Linux CPU findings
+ansible.builtin.debug:
+msg:
+"CPU Summary:"
+"{{ linux_cpu_summary.stdout }}"
+"Top CPU Processes:"
+"{{ linux_top_cpu.stdout_lines }}"
+when:
+ansible_system == "Linux"
+investigation_type in ["cpu", "both"]
+# ------------------------------------------------
+# STEP 4 - LINUX MEMORY INVESTIGATION
+# ------------------------------------------------
+name: Collect Linux memory utilization
+ansible.builtin.command: free -m
+register: linux_memory
+changed_when: false
+when:
+ansible_system == "Linux"
+investigation_type in ["memory", "both"]
+name: Identify top Linux memory processes
+ansible.builtin.shell: |
+ps -eo pid,ppid,user,%mem,%cpu,rss,vsz,etime,cmd \
+--sort=-%mem | head -{{ top_processes + 1 }}
+register: linux_top_memory
+changed_when: false
+when:
+ansible_system == "Linux"
+investigation_type in ["memory", "both"]
+name: Display Linux memory findings
+ansible.builtin.debug:
+msg:
+"Memory Summary:"
+"{{ linux_memory.stdout }}"
+"Top Memory Processes:"
+"{{ linux_top_memory.stdout_lines }}"
+when:
+ansible_system == "Linux"
+investigation_type in ["memory", "both"]
+# ------------------------------------------------
+# STEP 5 - LINUX PROCESS OWNERSHIP
+# ------------------------------------------------
+name: Collect Linux process ownership and cgroup
+ansible.builtin.shell: |
+echo "PID: {{ item }}"
+ps -fp {{ item }}
+echo "CGROUP:"
+cat /proc/{{ item }}/cgroup 2>/dev/null || true
+echo "EXECUTABLE:"
+readlink -f /proc/{{ item }}/exe 2>/dev/null || true
+loop: "{{ (linux_top_cpu.stdout_lines[1:] | default([]) | map('regex_search', '^\s([0-9]+)') | select('string') | list) if investigation_type in ['cpu', 'both'] else [] }}"
+register: linux_process_ownership
+changed_when: false
+when: ansible_system == "Linux"
+name: Display Linux ownership information
+ansible.builtin.debug:
+var: linux_process_ownership.results
+when:
+ansible_system == "Linux"
+investigation_type in ["cpu", "both"]
+# ------------------------------------------------
+# STEP 6 - WINDOWS SERVER VALIDATION
+# ------------------------------------------------
+name: Collect Windows server information
+ansible.windows.win_powershell:
+script: |
+$os = Get-CimInstance Win32_OperatingSystem
+$computer = Get-CimInstance Win32_ComputerSystem
+[PSCustomObject]@{
+Hostname = $env:COMPUTERNAME
+IPAddress = (Get-NetIPAddress -AddressFamily IPv4 |
+Where-Object {$_.IPAddress -notlike '127.' -and
+$_.IPAddress -notlike '169.254.'} |
+Select-Object -ExpandProperty IPAddress) -join ', '
+OS = $os.Caption
+Version = $os.Version
+Manufacturer = $computer.Manufacturer
+Model = $computer.Model
+} | ConvertTo-Json -Depth 3
+register: windows_server_info
+when: ansible_system == "Win32NT"
+name: Display Windows validation
+ansible.builtin.debug:
+var: windows_server_info.output
+when: ansible_system == "Win32NT"
+# ------------------------------------------------
+# STEP 7 - WINDOWS CPU INVESTIGATION
+# ------------------------------------------------
+name: Collect Windows CPU and process information
+ansible.windows.win_powershell:
+script: |
+$interval = 2
+$logicalProcessors = (Get-CimInstance Win32_ComputerSystem).NumberOfLogicalProcessors
+$before = Get-Process
+Start-Sleep -Seconds $interval
+$after = Get-Process
+$cpuResults = foreach ($p in $after) {
+$old = $before | Where-Object Id -eq $p.Id |
+Select-Object -First 1
+if ($null -ne $old) {
+$delta = $p.CPU - $old.CPU
+$usage = ($delta / $interval / $logicalProcessors) * 100
+[PSCustomObject]@{
+PID = $p.Id
+Name = $p.ProcessName
+CPUPercent = [math]::Round($usage, 2)
+WorkingSetMB = [math]::Round($p.WorkingSet64 / 1MB, 2)
+}
+}
+}
+$top = $cpuResults |
+Sort-Object CPUPercent -Descending |
+Select-Object -First {{ top_processes }}
+$details = foreach ($p in $top) {
+$proc = Get-CimInstance Win32_Process `
+-Filter "ProcessId=$($p.PID)"
+$owner = if ($proc) {
+Invoke-CimMethod -InputObject $proc -MethodName GetOwner
+}
+[PSCustomObject]@{
+PID = $p.PID
+Process = $p.Name
+CPUPercent = $p.CPUPercent
+WorkingSetMB = $p.WorkingSetMB
+ParentPID = $proc.ParentProcessId
+ExecutablePath = $proc.ExecutablePath
+CommandLine = $proc.CommandLine
+Owner = if ($owner.ReturnValue -eq 0) {
+"$($owner.Domain)$($owner.User)"
+} else { "Unavailable" }
+}
+}
+$details | ConvertTo-Json -Depth 5
+register: windows_cpu_results
+when:
+ansible_system == "Win32NT"
+investigation_type in ["cpu", "both"]
+name: Display Windows CPU investigation
+ansible.builtin.debug:
+var: windows_cpu_results.output
+when:
+ansible_system == "Win32NT"
+investigation_type in ["cpu", "both"]
+# ------------------------------------------------
+# STEP 8 - WINDOWS MEMORY INVESTIGATION
+# ------------------------------------------------
+name: Collect Windows memory utilization and top processes
+ansible.windows.win_powershell:
+script: |
+$memory = Get-Counter `
+'\Memory\Available MBytes',
+'\Memory% Committed Bytes In Use'
+$os = Get-CimInstance Win32_OperatingSystem
+$totalMemoryMB = [math]::Round(
+$os.TotalVisibleMemorySize / 1024, 2)
+$availableMB = [math]::Round(
+$os.FreePhysicalMemory / 1024, 2)
+$top = Get-Process |
+Sort-Object WorkingSet64 -Descending |
+Select-Object -First {{ top_processes }}
+$details = foreach ($p in $top) {
+$proc = Get-CimInstance Win32_Process `
+-Filter "ProcessId=$($p.Id)"
+$owner = if ($proc) {
+Invoke-CimMethod -InputObject $proc -MethodName GetOwner
+}
+[PSCustomObject]@{
+PID = $p.Id
+Name = $p.ProcessName
+WorkingSetMB = [math]::Round(
+$p.WorkingSet64 / 1MB, 2)
+PrivateMemoryMB = [math]::Round(
+$p.PrivateMemorySize64 / 1MB, 2)
+ParentPID = $proc.ParentProcessId
+ExecutablePath = $proc.ExecutablePath
+CommandLine = $proc.CommandLine
+Owner = if ($owner.ReturnValue -eq 0) {
+"$($owner.Domain)$($owner.User)"
+} else { "Unavailable" }
+}
+}
+[PSCustomObject]@{
+TotalMemoryMB = $totalMemoryMB
+AvailableMemoryMB = $availableMB
+UsedMemoryMB = $totalMemoryMB - $availableMB
+CounterData = $memory.CounterSamples |
+Select-Object Path, CookedValue
+TopProcesses = $details
+} | ConvertTo-Json -Depth 6
+register: windows_memory_results
+when:
+ansible_system == "Win32NT"
+investigation_type in ["memory", "both"]
+name: Display Windows memory investigation
+ansible.builtin.debug:
+var: windows_memory_results.output
+when:
+ansible_system == "Win32NT"
+investigation_type in ["memory", "both"]
+# ------------------------------------------------
+# STEP 9 - INVESTIGATION COMPLETION
+# ------------------------------------------------
+name: Investigation completion summary
+ansible.builtin.debug:
+msg:
+"Incident: {{ incident_number }}"
+"Hostname: {{ ansible_hostname }}"
+"Operating System: {{ ansible_distribution | default(ansible_system) }}"
+"Investigation Type: {{ investigation_type }}"
+"Cloud Provider: {{ cloud_provider }}"
+"Investigation Status: Data collection completed"
+
+::DISCLAIMER::
+The contents of this e-mail and any attachment(s) are confidential and intended for the named recipient(s) only. E-mail transmission is not guaranteed to be secure or error-free as information could be intercepted, corrupted, lost, destroyed, arrive late or incomplete, or may contain viruses in transmission. The e mail and its contents (with or without referred errors) shall therefore not attach any liability on the originator or HCL or its affiliates. Views or opinions, if any, presented in this email are solely those of the author and may not necessarily reflect the views or opinions of HCL or its affiliates. Any form of reproduction, dissemination, copying, disclosure, modification, distribution and / or publication of this message without the prior written consent of authorized representative of HCL is strictly pr
+become_method: sudo
+vars:
+incident_number: "INC000000"
+expected_hostname: ""
+expected_ip: ""
+cloud_provider: "AWS" # AWS or Azure
+investigation_type: "both" # cpu, memory, both
+top_processes: 15
+tasks:
+# ------------------------------------------------
+# STEP 1 - INCIDENT DETAILS
+# ------------------------------------------------
+name: Display incident information
+ansible.builtin.debug:
+msg:
+"Incident Number: {{ incident_number }}"
+"Cloud Provider: {{ cloud_provider }}"
+"Expected Hostname: {{ expected_hostname }}"
+"Expected IP: {{ expected_ip }}"
+# ------------------------------------------------
+# STEP 2 - VALIDATE LINUX SERVER
+# ------------------------------------------------
+name: Collect Linux hostname
+ansible.builtin.command: hostname
+register: linux_hostname
+changed_when: false
+when: ansible_system == "Linux"
+name: Collect Linux IP address
+ansible.builtin.command: hostname -I
+register: linux_ip
+changed_when: false
+when: ansible_system == "Linux"
+name: Collect Linux OS information
+ansible.builtin.command: cat /etc/os-release
+register: linux_os
+changed_when: false
+when: ansible_system == "Linux"
+name: Display Linux server validation
+ansible.builtin.debug:
+msg:
+"Hostname: {{ linux_hostname.stdout }}"
+"IP Address: {{ linux_ip.stdout }}"
+"Operating System: {{ linux_os.stdout }}"
+"Expected Hostname: {{ expected_hostname }}"
+"Expected IP: {{ expected_ip }}"
+"Hostname Match: {{ (expected_hostname | length == 0) or (linux_hostname.stdout | trim == expected_hostname) }}"
+"IP Match: {{ (expected_ip | length == 0) or (expected_ip in linux_ip.stdout.split()) }}"
+when: ansible_system == "Linux"
+# ------------------------------------------------
+# STEP 3 - LINUX CPU INVESTIGATION
+# ------------------------------------------------
+name: Collect Linux CPU utilization
+ansible.builtin.shell: |
+top -b -n 1 | head -20
+register: linux_cpu_summary
+changed_when: false
+when:
+ansible_system == "Linux"
+investigation_type in ["cpu", "both"]
+name: Identify top Linux CPU processes
+ansible.builtin.shell: |
+ps -eo pid,ppid,user,%cpu,%mem,etime,cmd \
+--sort=-%cpu | head -{{ top_processes + 1 }}
+register: linux_top_cpu
+changed_when: false
+when:
+ansible_system == "Linux"
+investigation_type in ["cpu", "both"]
+name: Display Linux CPU findings
+ansible.builtin.debug:
+msg:
+"CPU Summary:"
+"{{ linux_cpu_summary.stdout }}"
+"Top CPU Processes:"
+"{{ linux_top_cpu.stdout_lines }}"
+when:
+ansible_system == "Linux"
+investigation_type in ["cpu", "both"]
+# ------------------------------------------------
+# STEP 4 - LINUX MEMORY INVESTIGATION
+# ------------------------------------------------
+name: Collect Linux memory utilization
+ansible.builtin.command: free -m
+register: linux_memory
+changed_when: false
+when:
+ansible_system == "Linux"
+investigation_type in ["memory", "both"]
+name: Identify top Linux memory processes
+ansible.builtin.shell: |
+ps -eo pid,ppid,user,%mem,%cpu,rss,vsz,etime,cmd \
+--sort=-%mem | head -{{ top_processes + 1 }}
+register: linux_top_memory
+changed_when: false
+when:
+ansible_system == "Linux"
+investigation_type in ["memory", "both"]
+name: Display Linux memory findings
+ansible.builtin.debug:
+msg:
+"Memory Summary:"
+"{{ linux_memory.stdout }}"
+"Top Memory Processes:"
+"{{ linux_top_memory.stdout_lines }}"
+when:
+ansible_system == "Linux"
+investigation_type in ["memory", "both"]
+# ------------------------------------------------
+# STEP 5 - LINUX PROCESS OWNERSHIP
+# ------------------------------------------------
+name: Collect Linux process ownership and cgroup
+ansible.builtin.shell: |
+echo "PID: {{ item }}"
+ps -fp {{ item }}
+echo "CGROUP:"
+cat /proc/{{ item }}/cgroup 2>/dev/null || true
+echo "EXECUTABLE:"
+readlink -f /proc/{{ item }}/exe 2>/dev/null || true
+loop: "{{ (linux_top_cpu.stdout_lines[1:] | default([]) | map('regex_search', '^\s([0-9]+)') | select('string') | list) if investigation_type in ['cpu', 'both'] else [] }}"
+register: linux_process_ownership
+changed_when: false
+when: ansible_system == "Linux"
+name: Display Linux ownership information
+ansible.builtin.debug:
+var: linux_process_ownership.results
+when:
+ansible_system == "Linux"
+investigation_type in ["cpu", "both"]
+# ------------------------------------------------
+# STEP 6 - WINDOWS SERVER VALIDATION
+# ------------------------------------------------
+name: Collect Windows server information
+ansible.windows.win_powershell:
+script: |
+$os = Get-CimInstance Win32_OperatingSystem
+$computer = Get-CimInstance Win32_ComputerSystem
+[PSCustomObject]@{
+Hostname = $env:COMPUTERNAME
+IPAddress = (Get-NetIPAddress -AddressFamily IPv4 |
+Where-Object {$_.IPAddress -notlike '127.' -and
+$_.IPAddress -notlike '169.254.'} |
+Select-Object -ExpandProperty IPAddress) -join ', '
+OS = $os.Caption
+Version = $os.Version
+Manufacturer = $computer.Manufacturer
+Model = $computer.Model
+} | ConvertTo-Json -Depth 3
+register: windows_server_info
+when: ansible_system == "Win32NT"
+name: Display Windows validation
+ansible.builtin.debug:
+var: windows_server_info.output
+when: ansible_system == "Win32NT"
+# ------------------------------------------------
+# STEP 7 - WINDOWS CPU INVESTIGATION
+# ------------------------------------------------
+name: Collect Windows CPU and process information
+ansible.windows.win_powershell:
+script: |
+$interval = 2
+$logicalProcessors = (Get-CimInstance Win32_ComputerSystem).NumberOfLogicalProcessors
+$before = Get-Process
+Start-Sleep -Seconds $interval
+$after = Get-Process
+$cpuResults = foreach ($p in $after) {
+$old = $before | Where-Object Id -eq $p.Id |
+Select-Object -First 1
+if ($null -ne $old) {
+$delta = $p.CPU - $old.CPU
+$usage = ($delta / $interval / $logicalProcessors) * 100
+[PSCustomObject]@{
+PID = $p.Id
+Name = $p.ProcessName
+CPUPercent = [math]::Round($usage, 2)
+WorkingSetMB = [math]::Round($p.WorkingSet64 / 1MB, 2)
+}
+}
+}
+$top = $cpuResults |
+Sort-Object CPUPercent -Descending |
+Select-Object -First {{ top_processes }}
+$details = foreach ($p in $top) {
+$proc = Get-CimInstance Win32_Process `
+-Filter "ProcessId=$($p.PID)"
+$owner = if ($proc) {
+Invoke-CimMethod -InputObject $proc -MethodName GetOwner
+}
+[PSCustomObject]@{
+PID = $p.PID
+Process = $p.Name
+CPUPercent = $p.CPUPercent
+WorkingSetMB = $p.WorkingSetMB
+ParentPID = $proc.ParentProcessId
+ExecutablePath = $proc.ExecutablePath
+CommandLine = $proc.CommandLine
+Owner = if ($owner.ReturnValue -eq 0) {
+"$($owner.Domain)$($owner.User)"
+} else { "Unavailable" }
+}
+}
+$details | ConvertTo-Json -Depth 5
+register: windows_cpu_results
+when:
+ansible_system == "Win32NT"
+investigation_type in ["cpu", "both"]
+name: Display Windows CPU investigation
+ansible.builtin.debug:
+var: windows_cpu_results.output
+when:
+ansible_system == "Win32NT"
+investigation_type in ["cpu", "both"]
+# ------------------------------------------------
+# STEP 8 - WINDOWS MEMORY INVESTIGATION
+# ------------------------------------------------
+name: Collect Windows memory utilization and top processes
+ansible.windows.win_powershell:
+script: |
+$memory = Get-Counter `
+'\Memory\Available MBytes',
+'\Memory% Committed Bytes In Use'
+$os = Get-CimInstance Win32_OperatingSystem
+$totalMemoryMB = [math]::Round(
+$os.TotalVisibleMemorySize / 1024, 2)
+$availableMB = [math]::Round(
+$os.FreePhysicalMemory / 1024, 2)
+$top = Get-Process |
+Sort-Object WorkingSet64 -Descending |
+Select-Object -First {{ top_processes }}
+$details = foreach ($p in $top) {
+$proc = Get-CimInstance Win32_Process `
+-Filter "ProcessId=$($p.Id)"
+$owner = if ($proc) {
+Invoke-CimMethod -InputObject $proc -MethodName GetOwner
+}
+[PSCustomObject]@{
+PID = $p.Id
+Name = $p.ProcessName
+WorkingSetMB = [math]::Round(
+$p.WorkingSet64 / 1MB, 2)
+PrivateMemoryMB = [math]::Round(
+$p.PrivateMemorySize64 / 1MB, 2)
+ParentPID = $proc.ParentProcessId
+ExecutablePath = $proc.ExecutablePath
+CommandLine = $proc.CommandLine
+Owner = if ($owner.ReturnValue -eq 0) {
+"$($owner.Domain)$($owner.User)"
+} else { "Unavailable" }
+}
+}
+[PSCustomObject]@{
+TotalMemoryMB = $totalMemoryMB
+AvailableMemoryMB = $availableMB
+UsedMemoryMB = $totalMemoryMB - $availableMB
+CounterData = $memory.CounterSamples |
+Select-Object Path, CookedValue
+TopProcesses = $details
+} | ConvertTo-Json -Depth 6
+register: windows_memory_results
+when:
+ansible_system == "Win32NT"
+investigation_type in ["memory", "both"]
+name: Display Windows memory investigation
+ansible.builtin.debug:
+var: windows_memory_results.output
+when:
+ansible_system == "Win32NT"
+investigation_type in ["memory", "both"]
+# ------------------------------------------------
+# STEP 9 - INVESTIGATION COMPLETION
+# ------------------------------------------------
+name: Investigation completion summary
+ansible.builtin.debug:
+msg:
+"Incident: {{ incident_number }}"
+"Hostname: {{ ansible_hostname }}"
+"Operating System: {{ ansible_distribution | default(ansible_system) }}"
+"Investigation Type: {{ investigation_type }}"
+"Cloud Provider: {{ cloud_provider }}"
+"Investigation Status: Data collection completed"
+
+::DISCLAIMER::
+The contents of this e-mail and any attachment(s) are confidential and intended for the named recipient(s) only. E-mail transmission is not guaranteed to be secure or error-free as information could be intercepted, corrupted, lost, destroyed, arrive late or incomplete, or may contain viruses in transmission. The e mail and its contents (with or without referred errors) shall therefore not attach any liability on the originator or HCL or its affiliates. Views or opinions, if any, presented in this email are solely those of the author and may not necessarily reflect the views or opinions of HCL or its affiliates. Any form of reproduction, dissemination, copying, disclosure, modification, distribution and / or publication of this message without the prior written consent of authorized representative of HCL is strictly pr
